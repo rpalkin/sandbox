@@ -88,9 +88,16 @@ EOF
 
 ;; Deny reading project secrets/sandbox internals and user/data files outside this project,
 ;; except read-only agent configuration directories.
+;;
+;; These deny file-read-DATA (file contents) only, NOT file-read-metadata (stat).
+;; Path resolvers, posix_spawnp's PATH walk, and Node's module resolver all need to
+;; stat arbitrary ancestor/PATH dirs under /Users; a blanket file-read* deny makes
+;; those stats return EPERM and breaks tool spawning and extension loading. Blocking
+;; contents still prevents reading secret files (~/.ssh/*, .env, …); only existence,
+;; size, and timestamps leak.
 (deny file-read* (literal env-file))
-(deny file-read* (subpath sb-dir))
-(deny file-read*
+(deny file-read-data (subpath sb-dir))
+(deny file-read-data
   (require-all
     (subpath "/Users")
     (require-not
@@ -141,6 +148,7 @@ EOF
     (require-not
       (require-any
         (subpath repo)
+        (subpath "$HOME/.pi")
         (subpath "$HOME/.jcode")
         (subpath "$HOME/.local/share/opencode")
         (subpath "$HOME/.local/state/opencode")

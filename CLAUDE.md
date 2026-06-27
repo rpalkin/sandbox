@@ -31,10 +31,13 @@ The trust boundary is the macOS sandbox. The token must live **outside** the jai
    directory, an `.envrc` (direnv) that prepends `.sb` to `PATH`, and an `.env`.
    It generates three artifacts into `.sb/`:
    - `sandbox.sb` — the `sandbox-exec` profile (allow-by-default, then deny). It
-     blocks reads of `.env` and `.sb/`, blocks reads of `/Users` **except** the
-     repo and an explicit allowlist of agent config dirs (`~/.claude`, `~/.codex`,
-     `~/.jcode`, opencode/pi dirs, gitconfig), and denies regular-file writes
-     outside the repo (with carve-outs for agent state and `TMPDIR`).
+     blocks reads of `.env` (contents + metadata), and blocks reads of the file
+     **contents** (`file-read-data`, not `stat`) of `.sb/` and of `/Users`
+     **except** the repo and an explicit allowlist of agent config dirs
+     (`~/.claude`, `~/.codex`, `~/.jcode`, opencode/pi dirs, gitconfig). Metadata
+     (`stat`) stays readable so path/`PATH`/module resolvers don't EPERM. It also
+     denies regular-file writes outside the repo (with carve-outs for agent state
+     including `~/.pi`, and `TMPDIR`).
    - `sandbox-exec-local` — the launcher. It optionally starts `git-proxy`
      **outside** the sandbox, **scrubs the token env var** from the child, rewrites
      git remotes via `GIT_CONFIG_*` `insteadOf` so `git@github.com:` and
