@@ -1,0 +1,169 @@
+# Initialize a Python project with .venv, direnv, and a local macOS sandbox
+venv-init() {
+  local project_dir
+  project_dir="$(pwd -P)"
+
+  python3 -m venv .venv
+
+  mkdir -p .sb
+  cat > .sb/sandbox-exec-local <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+sb_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_dir="$(cd "$sb_dir/.." && pwd)"
+
+if [[ $# -eq 0 ]]; then
+  echo "usage: $0 <command> [args...]" >&2
+  exit 64
+fi
+
+# Start the credential-injecting git proxy outside the sandbox if this project
+# configures one (.sb/git-proxy.toml) and the binary is present. The proxy holds
+# the token; the sandboxed command must NOT inherit it, so it is scrubbed below.
+proxy_cfg="$sb_dir/git-proxy.toml"
+# Resolve the proxy binary from PATH; GIT_PROXY_BIN overrides for non-installed builds.
+proxy_bin="${GIT_PROXY_BIN:-$(command -v git-proxy 2>/dev/null || true)}"
+if [[ -f "$proxy_cfg" && -x "$proxy_bin" ]]; then
+  pidfile="$repo_dir/.git-proxy.pid"
+  if ! { [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; }; then
+    (
+      set -a
+      [[ -f "$repo_dir/.env" ]] && . "$repo_dir/.env"
+      set +a
+      exec "$proxy_bin" -config "$proxy_cfg"
+    ) >>"$repo_dir/.git-proxy.log" 2>&1 &
+    echo "$!" >"$pidfile"
+  fi
+  # Never let the sandboxed process inherit the proxy token.
+  token_env="$(sed -n 's/^[[:space:]]*token_env[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$proxy_cfg")"
+  unset "${token_env:-GIT_PROXY_TOKEN}"
+  # Transparently route the sandboxed git's GitHub access through the proxy, so a
+  # plain `git push origin` reaches it with no per-repo remote setup. Listen addr
+  # is read from the config so it stays in sync.
+  listen="$(sed -n 's/^[[:space:]]*listen[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$proxy_cfg")"
+  proxy_base="http://${listen:-127.0.0.1:8088}/"
+  export GIT_CONFIG_COUNT=2
+  export GIT_CONFIG_KEY_0="url.${proxy_base}.insteadOf" GIT_CONFIG_VALUE_0="git@github.com:"
+  export GIT_CONFIG_KEY_1="url.${proxy_base}.insteadOf" GIT_CONFIG_VALUE_1="https://github.com/"
+fi
+
+cmd="$1"
+shift
+if [[ "$cmd" != */* ]]; then
+  if [[ "$cmd" == "jcode" && -x "$HOME/.local/bin/jcode" ]]; then
+    cmd="$HOME/.local/bin/jcode"
+  elif resolved="$(command -v "$cmd" 2>/dev/null)"; then
+    cmd="$resolved"
+  elif [[ -x "$HOME/.local/bin/$cmd" ]]; then
+    cmd="$HOME/.local/bin/$cmd"
+  fi
+fi
+
+exec sandbox-exec -f "$sb_dir/sandbox.sb" "$cmd" "$@"
+EOF
+  chmod +x .sb/sandbox-exec-local
+
+  cat > .sb/jcode <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+sb_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo_dir="$(cd "$sb_dir/.." && pwd)"
+export JCODE_HOME="${JCODE_HOME:-$HOME/.jcode}"
+exec "$sb_dir/sandbox-exec-local" jcode --socket "$repo_dir/.jcode-sandbox.sock" "$@"
+EOF
+  chmod +x .sb/jcode
+
+  cat > .sb/sandbox.sb <<EOF
+;; macOS sandbox-exec profile for this project.
+;; Allows project access, blocks .env and .sb, allows read-only agent configs,
+;; and denies regular-file writes outside the project.
+(version 1)
+
+(allow default)
+
+(define repo "$project_dir")
+(define env-file "$project_dir/.env")
+(define sb-dir "$project_dir/.sb")
+(define jcode-link "$HOME/.local/bin/jcode")
+
+;; Deny reading project secrets/sandbox internals and user/data files outside this project,
+;; except read-only agent configuration directories.
+(deny file-read* (literal env-file))
+(deny file-read* (subpath sb-dir))
+(deny file-read*
+  (require-all
+    (subpath "/Users")
+    (require-not
+      (require-any
+        (subpath repo)
+        (literal jcode-link)
+        (literal "$HOME/.gitconfig")
+        (subpath "$HOME/.config/git")
+        (subpath "$HOME/.jcode")
+        (subpath "$HOME/.claude")
+        (subpath "$HOME/.config/opencode")
+        (subpath "$HOME/.local/share/opencode")
+        (subpath "$HOME/.local/state/opencode")
+        (subpath "$HOME/.cache/opencode")
+        (subpath "$HOME/.codex")
+        (subpath "$HOME/.config/codex")
+        (subpath "$HOME/.pi")
+        (subpath "$HOME/.pi-agent")
+        (subpath "$HOME/.pi_agent")
+        (subpath "$HOME/.config/pi-agent")
+        (subpath "$HOME/.config/pi_agent")))))
+(deny file-read* (subpath "/private/tmp"))
+(deny file-read* (subpath "/tmp"))
+;; /etc rarely holds user secrets, but a blanket deny breaks TLS cert
+;; verification and name resolution. Deny it except the files tools need.
+;; (/etc is a symlink to /private/etc, so paths canonicalize there.)
+(deny file-read*
+  (require-all
+    (subpath "/private/etc")
+    (require-not
+      (require-any
+        (subpath "/private/etc/ssl")
+        (literal "/private/etc/hosts")
+        (literal "/private/etc/resolv.conf")
+        (literal "/private/etc/services")
+        (literal "/private/etc/protocols")
+        (literal "/private/etc/gitconfig")))))
+
+;; Deny writing .env, sandbox internals, and regular files outside this project,
+;; except Jcode state under ~/.jcode for JCODE_HOME and the per-user TMPDIR
+;; (Bun/opencode JIT-compile .dylib files there; blocking them crashes the TUI).
+;; The REGULAR-FILE qualifier keeps stdout/stderr pipes and devices usable.
+(deny file-write* (literal env-file))
+(deny file-write* (subpath sb-dir))
+(deny file-write*
+  (require-all
+    (vnode-type REGULAR-FILE)
+    (require-not
+      (require-any
+        (subpath repo)
+        (subpath "$HOME/.jcode")
+        (subpath "$HOME/.local/share/opencode")
+        (subpath "$HOME/.local/state/opencode")
+        (subpath "$HOME/.cache/opencode")
+        (subpath "/private/var/folders")))))
+EOF
+
+  cat > .envrc <<'EOF'
+source .venv/bin/activate
+dotenv_if_exists
+PATH_add .sb
+EOF
+
+  touch .env
+  if ! grep -Eq '(^|[=:])([^[:space:]]*/)?\.sb(:|"|$)' .env 2>/dev/null; then
+    cat >> .env <<EOF
+export PATH="$project_dir/.sb:\$PATH"
+EOF
+  fi
+
+  if command -v direnv >/dev/null 2>&1; then
+    direnv allow
+  else
+    echo "venv-init: direnv not found; run 'direnv allow' after installing/loading direnv" >&2
+  fi
+}

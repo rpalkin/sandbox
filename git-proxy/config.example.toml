@@ -1,0 +1,17 @@
+# Example git-proxy config. Copy into a project's .sb/git-proxy.toml and edit.
+# The proxy runs OUTSIDE the sandbox and injects the GitHub token, so a sandboxed
+# agent can push/pull the pinned repos below without ever seeing a credential.
+
+# Address the proxy listens on (plaintext localhost only).
+listen = "127.0.0.1:8088"
+
+# Name of the env var holding the GitHub token (a PAT). Loaded from the project's
+# .env by sandbox-exec-local; the token itself is NEVER written in this file.
+token_env = "GIT_PROXY_TOKEN"
+
+# One [[pin]] per repo the sandboxed agent is allowed to reach. `path` is the
+# request path the agent uses; `upstream` is the real https GitHub repo. Only the
+# git smart-HTTP endpoints of pinned repos are forwarded; anything else is rejected.
+[[pin]]
+path = "/owner/repo.git"
+upstream = "https://github.com/owner/repo.git"
